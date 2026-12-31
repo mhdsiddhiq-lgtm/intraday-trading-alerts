@@ -1,0 +1,50 @@
+name: Intraday Trading Alerts (FCR + STR + Gamma)
+
+on:
+  schedule:
+    # 04:15 UTC = 09:45 AM IST (Mon-Fri)
+    # 09:45 to 15:35 IST = 350 mins (< 360 min GitHub job limit!)
+    - cron: '15 4 * * 1-5'
+  workflow_dispatch:
+    inputs:
+      force_expiry:
+        description: 'Test mode: non-expiry / holiday-layum STR & Gamma run pannanuma?'
+        required: false
+        default: 'false'
+        type: choice
+        options:
+          - 'false'
+          - 'true'
+
+concurrency:
+  group: intraday-trading-alerts
+  cancel-in-progress: false
+
+jobs:
+  run-intraday-scanners:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+
+    env:
+      PYTHONUNBUFFERED: "1"
+      IND_ACCESS_TOKEN: ${{ secrets.IND_ACCESS_TOKEN }}
+      TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+      TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+      TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+      TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+      FORCE_EXPIRY: ${{ github.event.inputs.force_expiry || 'false' }}
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: pip install --no-cache-dir -r requirements.txt
+
+      - name: Run FCR (+ STR & Gamma on expiry days)
+        run: python run_all.py
