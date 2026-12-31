@@ -1,0 +1,3 @@
+# Official NSE/BSE Trading Holidays (YYYY-MM-DD format, one date per line)
+# NSE/BSE website-la 2027 official holiday list paarthu indha format-la keezha add pannunga:
+# 2027-01-26  # Example format
