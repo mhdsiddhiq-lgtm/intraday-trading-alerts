@@ -8,8 +8,8 @@ import requests
 
 # ================= CONFIG =================
 IND_ACCESS_TOKEN = os.environ.get("IND_ACCESS_TOKEN", "").strip()
-TG_BOT_TOKEN     = os.environ.get("TG_BOT_TOKEN", "").strip()
-TG_CHAT_ID       = os.environ.get("TG_CHAT_ID", "").strip()
+TG_BOT_TOKEN     = os.environ.get("TG_BOT_TOKEN", "").strip() or os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+TG_CHAT_ID       = os.environ.get("TG_CHAT_ID", "").strip() or os.environ.get("TELEGRAM_CHAT_ID", "").strip()
 # INDstocks 1-minute endpoint (first run-la API 404 vandhaa unga old 1m path-a verify pannunga)
 API_INTERVAL = "1minute"
 
@@ -45,6 +45,7 @@ RR_MULTIPLE           = 2.0   # 1:2 Risk-Reward target reference
 
 IST = timezone(timedelta(hours=5, minutes=30))
 STATE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "st_scalp_state.json")
+IS_GITHUB = os.environ.get("GITHUB_ACTIONS") == "true"
 # ==========================================
 
 
@@ -175,6 +176,9 @@ def reset_if_new_day(today):
 
 
 def send_telegram(msg):
+    if not TG_BOT_TOKEN or not TG_CHAT_ID:
+        print("Telegram Error: TG_BOT_TOKEN or TG_CHAT_ID is missing!")
+        return False
     url = f"https://api.telegram.org/bot{TG_BOT_TOKEN}/sendMessage"
     try:
         r = requests.post(
@@ -189,9 +193,13 @@ def send_telegram(msg):
     except Exception as e:
         print("Telegram Error:", e)
         return False
+# --- ST PART 1 END ---
 
 
 def fetch_1m_candles(scrip_code, now):
+    if not IND_ACCESS_TOKEN:
+        print(f"API Auth Error for {scrip_code}: IND_ACCESS_TOKEN is missing!")
+        return None
     start = now.replace(hour=9, minute=15, second=0, microsecond=0)
     url = f"https://api.indstocks.com/market/historical/{API_INTERVAL}"
     headers = {"Authorization": IND_ACCESS_TOKEN}
@@ -312,6 +320,7 @@ def build_completed_5m(df_1m_done, req_now):
 def suggest_otm_strike(close_price, side, step, offset):
     atm = round(close_price / step) * step
     return int(atm + offset) if side == "CE" else int(atm - offset)
+# --- ST PART 2 END ---
 
 
 def evaluate_index(name, info):
@@ -637,4 +646,305 @@ def evaluate_index(name, info):
                 and (c1_c < c2_c)
                 and (c1_c < c1_st)
             )
-            if
+            if rej_1c or rej_2c:
+                rej_type = "1-Candle" if rej_1c else "2-Candle"
+                rej_high = c1_h if rej_1c else max(c2_h, c1_h)
+                rej_low = c1_l if rej_1c else min(c2_l, c1_l)
+                sl_price = rej_high + sl_buf
+                risk_pts = sl_price - c0_c
+                st_dist = c0_st - c0_c
+                confirm_color_ok = c0_c < c0_o
+                broke_rej = c0_c < rej_low
+                right_side_st = c0_c < c0_st
+                if armed_side == "PE" and not state["armed_rej_seen"][name]:
+                    state["armed_rej_seen"][name] = True
+                    save_state()
+
+                if not confirm_color_ok:
+                    status = f" | PE SKIP ({c0_color} confirm candle)"
+                elif not broke_rej:
+                    status = f" | PE SKIP (Close {c0_c:.2f} >= RejL {rej_low:.2f})"
+                elif not right_side_st:
+                    status = " | PE SKIP (Close >= ST)"
+                elif c0_body_ratio < MIN_BODY_RATIO:
+                    status = f" | PE SKIP (Weak body {body_pct} < {int(MIN_BODY_RATIO * 100)}%)"
+                elif not vol_ok:
+                    status = f" | PE SKIP (Low vol {int(c0_v)} < {int(MIN_VOL_RATIO * avg_vol)})"
+                elif blocked_reason:
+                    missed_info = ("PE", f"{rej_type} valid, skipped ({blocked_reason})")
+                    status = f" | PE MISSED ({blocked_reason})"
+                elif risk_pts <= 0:
+                    status = f" | PE SKIP (Invalid risk {risk_pts:.1f})"
+                elif risk_pts > max_risk:
+                    missed_info = ("PE", f"{rej_type} confirmed but Risk {risk_pts:.1f} > Max {max_risk:.0f}")
+                    status = f" | PE MISSED (Risk {risk_pts:.1f} > {max_risk:.0f})"
+                elif st_dist > max_st_dist:
+                    missed_info = ("PE", f"{rej_type} confirmed but Extended {st_dist:.1f} > Max {max_st_dist:.0f}")
+                    status = f" | PE MISSED (Extended {st_dist:.1f} > {max_st_dist:.0f})"
+                else:
+                    confirm_signal = "PE"
+                    tp_price = c0_c - (risk_pts * RR_MULTIPLE)
+                    status = f" | PE CONFIRM! ({rej_type})"
+
+        # ---------- ARMED NEAR-MISS / DRIFT / TIMEOUT CHECK ----------
+        if confirm_signal is None and missed_info is None and armed_side == side_lbl and c0_ts > armed_candle_ts:
+            dist_0 = (c0_c - c0_st) if dir_1m == 1 else (c0_st - c0_c)
+            min_gap = state["armed_min_gap"][name]
+            near_miss_limit = max(tol * 2.5, 1.2 * atr0)
+            bounce_away = dist_0 >= (min_gap + max(tol, 1.0 * atr0))
+            elapsed_armed = c0_ts - armed_candle_ts
+
+            if dist_0 > max_pre_dist and bounce_away and min_gap <= near_miss_limit:
+                st_dist = dist_0
+                missed_info = (
+                    armed_side,
+                    f"Near-miss bounce! Closest gap {min_gap:.1f} pts without ST touch, moved to {dist_0:.1f} pts",
+                )
+                status = f" | {armed_side} MISSED (Near-miss bounce)"
+            elif dist_0 > max_pre_dist:
+                cancel_info = (
+                    armed_side,
+                    f"Price moved away without touching ST (Gap {dist_0:.1f} > {max_pre_dist:.0f} pts)",
+                )
+                status = f" | {armed_side} CANCELLED (Moved away)"
+            elif elapsed_armed >= PRE_ARM_VALID_MINUTES * 60:
+                rej_note = "Rejection seen, confirmation failed" if state["armed_rej_seen"][name] else "No ST touch/rejection"
+                cancel_info = (
+                    armed_side,
+                    f"{PRE_ARM_VALID_MINUTES}m window expired ({rej_note})",
+                )
+                status = f" | {armed_side} CANCELLED (Timeout {PRE_ARM_VALID_MINUTES}m)"
+
+        # ---------- STAGE 1: ~5-Candle Advance PRE-ALERT ----------
+        if (
+            confirm_signal is None
+            and missed_info is None
+            and cancel_info is None
+            and status == " | WAIT"
+            and armed_side == ""
+            and not blocked_reason
+        ):
+            dist_0 = (c0_c - c0_st) if dir_1m == 1 else (c0_st - c0_c)
+            dist_1 = (c1_c - c1_st) if dir_1m == 1 else (c1_st - c1_c)
+            dist_3 = (c3_c - c3_st) if dir_1m == 1 else (c3_st - c3_c)
+            pre_cooldown_ok = (last_pre_ts == 0) or ((now_ts - last_pre_ts) >= PRE_COOLDOWN_MINUTES * 60)
+
+            if dist_0 <= 0 or dist_1 <= 0 or dist_3 <= 0:
+                status = f" | {side_lbl} WAIT (Near/across ST)"
+            elif max_pre_dist <= min_pre_dist:
+                status = f" | {side_lbl} WAIT (Low volatility ATR={atr0:.1f})"
+            elif dist_0 <= min_pre_dist:
+                status = f" | {side_lbl} NEAR ST (Gap={dist_0:.1f}, watching touch)"
+            elif dist_0 > max_pre_dist:
+                status = f" | {side_lbl} WAIT (Gap={dist_0:.1f} > PreMax {max_pre_dist:.0f})"
+            else:
+                approach_rate = (dist_3 - dist_0) / float(PRE_LOOKBACK_BARS)
+                if approach_rate <= 0:
+                    status = f" | {side_lbl} WAIT (Moving away, Gap={dist_0:.1f})"
+                else:
+                    eta_bars = dist_0 / approach_rate
+                    not_bounced_away = dist_0 <= (dist_1 + 0.3 * atr0)
+                    not_spike = c0_range <= (MAX_SPIKE_ATR_MULT * atr0)
+                    if not not_spike:
+                        status = f" | {side_lbl} PRE SKIP (Spike candle {c0_range:.1f})"
+                    elif not not_bounced_away:
+                        status = f" | {side_lbl} WAIT (Bouncing away, ETA={eta_bars:.1f}m)"
+                    elif not (MIN_ETA_BARS <= eta_bars <= MAX_ETA_BARS):
+                        status = f" | {side_lbl} WAIT (ETA={eta_bars:.1f}m, Gap={dist_0:.1f})"
+                    elif not pre_cooldown_ok or c0_ts == last_pre_candle_ts:
+                        status = f" | {side_lbl} WAIT (Pre-cooldown, ETA~{eta_bars:.1f}m)"
+                    else:
+                        pre_signal = side_lbl
+                        st_dist = dist_0
+                        status = f" | {side_lbl} PRE-ALERT! (ETA~{eta_bars:.1f}m)"
+        elif (
+            confirm_signal is None
+            and missed_info is None
+            and cancel_info is None
+            and armed_side != ""
+            and status == " | WAIT"
+        ):
+            elapsed_m = max(0, int((c0_ts - armed_candle_ts) // 60))
+            status = f" | {armed_side} ARMED ({elapsed_m}/{PRE_ARM_VALID_MINUTES}m, MinGap={state['armed_min_gap'][name]:.1f})"
+
+    print(
+        f"[{c_time}] {name} ({info['code']}): Close={c0_c:.2f} [{c0_color}] "
+        f"| 1mST={c0_st:.2f}({t1m_lbl}) 5mST={t5m_lbl} ATR={atr0:.1f} | Body={body_pct}{status}"
+    )
+
+    # ---------- SEND MESSAGE 1: PRE-ALERT ----------
+    if pre_signal:
+        strike_ref = suggest_otm_strike(c0_c, pre_signal, info["strike_step"], info["otm_offset"])
+        eta_round = max(2, int(round(eta_bars)))
+        msg = (
+            f"🟡 <b>READY / PRE-ALERT (~{eta_round}m early) - {name} FUT ({pre_signal})</b>\n"
+            f"Status: Pulling back toward 1m ST(10,3) | <b>1m & 5m {t1m_lbl}</b>\n"
+            f"Contract: <code>{info['code']}</code> | Candle: {c_time}\n"
+            f"1m Close: <b>{c0_c:.2f}</b> | 1m ST: <b>{c0_st:.2f}</b>\n"
+            f"Gap to ST: <b>{st_dist:.1f} pts</b> | Speed: {approach_rate:.1f} pts/min\n"
+            f"ETA to ST touch: <b>~{eta_bars:.1f} candles (~{eta_round} mins)</b>\n"
+            f"Open Watchlist: <b>{strike_ref} {pre_signal}</b> <i>(verify Spot before order)</i>\n"
+            f"<i>DON'T ENTER NOW — Chart open panni confirm/cancel/missed alert-ku wait pannunga!</i>"
+        )
+        if send_telegram(msg):
+            state["last_pre_ts"][name] = now_ts
+            state["last_pre_candle_ts"][name] = c0_ts
+            state["armed_side"][name] = pre_signal
+            state["armed_ts"][name] = now_ts
+            state["armed_candle_ts"][name] = c0_ts
+            state["armed_min_gap"][name] = st_dist
+            state["armed_rej_seen"][name] = False
+            save_state()
+            print(f"{name} {pre_signal} PRE-ALERT Sent! (ETA ~{eta_bars:.1f}m)")
+
+    # ---------- SEND MESSAGE 2: CONFIRMED ENTRY ----------
+    elif confirm_signal:
+        icon = "🟢" if confirm_signal == "CE" else "🔴"
+        strike_ref = suggest_otm_strike(c0_c, confirm_signal, info["strike_step"], info["otm_offset"])
+        vol_txt = f"{int(c0_v)} ({c0_v / avg_vol:.2f}x avg)" if avg_vol > 0 else "N/A"
+        trigger_lvl = c0_h if confirm_signal == "CE" else c0_l
+        msg = (
+            f"{icon} <b>CONFIRMED ENTRY - {name} FUT ({confirm_signal})</b>\n"
+            f"Setup: <b>{rej_type} ST Rejection</b> + 1m/5m {t1m_lbl}\n"
+            f"Contract: <code>{info['code']}</code> | Candle: {c_time}\n"
+            f"1m Close: <b>{c0_c:.2f}</b> (Body: {body_pct})\n"
+            f"1m ST(10,3): <b>{c0_st:.2f}</b> (Dist: {st_dist:.1f} / Max {max_st_dist:.0f})\n"
+            f"Volume: {vol_txt}\n"
+            f"Entry: Next 1m breaks <b>{trigger_lvl:.2f}</b> (within {CONFIRM_VALID_MINUTES}m)\n"
+            f"Hard SL (Fut): <b>{sl_price:.2f}</b> (Risk: {risk_pts:.1f} / Max {max_risk:.0f})\n"
+            f"1:2 Target (Fut): <b>{tp_price:.2f}</b>\n"
+            f"Near OTM Ref: <b>{strike_ref} {confirm_signal}</b> <i>(verify Spot before order)</i>\n"
+            f"Alert #{count + 1}/{MAX_ALERTS_PER_DAY}"
+        )
+        if send_telegram(msg):
+            state["alert_count"][name] = count + 1
+            state["last_alert_ts"][name] = now_ts
+            state["last_candle_ts"][name] = c0_ts
+            clear_armed(name)
+            state["pending_side"][name] = confirm_signal
+            state["pending_ts"][name] = now_ts
+            state["pending_candle_ts"][name] = c0_ts
+            state["pending_trigger"][name] = trigger_lvl
+            state["pending_sl"][name] = sl_price
+            state["pending_tp"][name] = tp_price
+            save_state()
+            print(f"{name} ST-Reject {confirm_signal} CONFIRMED ENTRY Sent! ({count + 1}/{MAX_ALERTS_PER_DAY})")
+        else:
+            print(f"{name} {confirm_signal} Alert failed to send; will retry if next candle qualifies.")
+
+    # ---------- SEND MESSAGE 4: MISSED ENTRY ----------
+    elif missed_info:
+        m_side, m_reason = missed_info
+        missed_ok = (
+            armed_side == m_side
+            or (
+                c0_ts != last_missed_candle_ts
+                and (last_missed_ts == 0 or (now_ts - last_missed_ts) >= MISSED_COOLDOWN_MINS * 60)
+            )
+        )
+        if missed_ok:
+            msg = (
+                f"🟠 <b>MISSED ENTRY - {name} FUT ({m_side})</b>\n"
+                f"Contract: <code>{info['code']}</code> | Candle: {c_time}\n"
+                f"Reason: <b>{m_reason}</b>\n"
+                f"1m Close: <b>{c0_c:.2f}</b> | 1m ST: <b>{c0_st:.2f}</b> (Body: {body_pct})\n"
+                f"<i>Don't chase late move — adutha fresh setup-ku wait pannunga!</i>"
+            )
+            if send_telegram(msg):
+                state["last_missed_ts"][name] = now_ts
+                state["last_missed_candle_ts"][name] = c0_ts
+                if armed_side == m_side:
+                    clear_armed(name)
+                save_state()
+                print(f"{name} {m_side} MISSED ENTRY Sent! ({m_reason})")
+
+    # ---------- SEND MESSAGE 3: CANCELLED ----------
+    elif cancel_info:
+        c_side, c_reason = cancel_info
+        msg = (
+            f"⚪ <b>CANCELLED - {name} {c_side} PRE-ALERT</b>\n"
+            f"Contract: <code>{info['code']}</code> | Candle: {c_time}\n"
+            f"Reason: <b>{c_reason}</b>\n"
+            f"1m Close: <b>{c0_c:.2f}</b> | 1m ST: <b>{c0_st:.2f}</b>\n"
+            f"Don't take {c_side} entry."
+        )
+        if send_telegram(msg):
+            clear_armed(name)
+            save_state()
+            print(f"{name} {c_side} CANCELLED Sent! ({c_reason})")
+# --- ST PART 3 END ---
+
+
+def check_scalp():
+    now = datetime.now(IST)
+    reset_if_new_day(now.date())
+    hhmm = now.strftime("%H:%M")
+
+    if hhmm < TRADING_START:
+        print(f"[{hhmm}] Waiting for scalping window ({TRADING_START}-{TRADING_END})...")
+        return
+    if hhmm > TRADING_END:
+        print(f"[{hhmm}] Scalping window closed ({TRADING_START}-{TRADING_END}). Waiting for next session...")
+        return
+
+    for name, info in get_indices(now.date()).items():
+        evaluate_index(name, info)
+
+
+def _normalize_expiry_names(raw_names):
+    out = set()
+    for x in raw_names:
+        u = x.strip().upper()
+        if u in ("NIFTY", "NIFTY 50", "NIFTY50"):
+            out.add("NIFTY 50")
+        elif u == "SENSEX":
+            out.add("SENSEX")
+        elif u:
+            out.add(x.strip())
+    return out
+
+
+# --- GitHub Expiry-Only Filter (holiday-shift aware) ---
+_orig_get_indices = get_indices
+def get_indices(today):
+    items = _orig_get_indices(today)
+    env_exp = os.environ.get("ACTIVE_EXPIRIES")
+    if env_exp is None:
+        env_exp = os.environ.get("EXPIRY_INDICES")
+    if env_exp is not None:
+        active = _normalize_expiry_names(env_exp.split(","))
+    else:
+        try:
+            import expiry_calendar as ec
+            if hasattr(ec, "get_today_expiries"):
+                active = _normalize_expiry_names(ec.get_today_expiries(today))
+            elif hasattr(ec, "get_expiry_status"):
+                st = ec.get_expiry_status(today)
+                active = set()
+                if st.get("nifty_expiry"):
+                    active.add("NIFTY 50")
+                if st.get("sensex_expiry"):
+                    active.add("SENSEX")
+            else:
+                return items
+        except ImportError:
+            return items
+    return {k: v for k, v in items.items() if k in active}
+# -------------------------------------------------------
+
+print("ST-Reject 4-Message Scanner Started (PRE / CONFIRM / CANCELLED / MISSED | SENSEX + NIFTY 50)...")
+if not IND_ACCESS_TOKEN or not TG_BOT_TOKEN or not TG_CHAT_ID:
+    print("⚠️ Missing env secrets in st_scalp_alert.py!")
+
+while True:
+    try:
+        check_scalp()
+    except Exception as e:
+        print("Error:", e)
+    now = datetime.now(IST)
+    if IS_GITHUB and now.strftime("%H:%M") > TRADING_END:
+        print(f"[{now.strftime('%H:%M')}] Scalping window closed. Exiting cleanly on GitHub Actions.")
+        break
+    wait_sec = (60 - now.second) + 3
+    time.sleep(wait_sec)
+# --- END OF ST_SCALP_ALERT.PY ---
