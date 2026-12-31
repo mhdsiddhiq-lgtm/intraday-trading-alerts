@@ -8,8 +8,8 @@ import requests
 
 # ================= CONFIG =================
 IND_ACCESS_TOKEN = os.environ.get("IND_ACCESS_TOKEN", "").strip()
-TG_BOT_TOKEN     = os.environ.get("TG_BOT_TOKEN", "").strip()
-TG_CHAT_ID       = os.environ.get("TG_CHAT_ID", "").strip()
+TG_BOT_TOKEN     = os.environ.get("TG_BOT_TOKEN", "").strip() or os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+TG_CHAT_ID       = os.environ.get("TG_CHAT_ID", "").strip() or os.environ.get("TELEGRAM_CHAT_ID", "").strip()
 API_INTERVAL = "1minute"
 
 # Auto-filter: Tuesday = NIFTY 50 (1), Thursday = SENSEX (3)
@@ -40,6 +40,7 @@ RR_MULTIPLE        = 2.0    # 1:2 Futures target reference
 
 IST = timezone(timedelta(hours=5, minutes=30))
 STATE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "gamma_state.json")
+IS_GITHUB = os.environ.get("GITHUB_ACTIONS") == "true"
 # ==========================================
 
 
@@ -164,6 +165,9 @@ def reset_if_new_day(today):
 
 
 def send_telegram(msg):
+    if not TG_BOT_TOKEN or not TG_CHAT_ID:
+        print("Telegram Error: TG_BOT_TOKEN or TG_CHAT_ID is missing!")
+        return False
     url = f"https://api.telegram.org/bot{TG_BOT_TOKEN}/sendMessage"
     try:
         r = requests.post(
@@ -178,9 +182,13 @@ def send_telegram(msg):
     except Exception as e:
         print("Telegram Error:", e)
         return False
+# --- GAMMA PART 1 END ---
 
 
 def fetch_1m_candles(scrip_code, now):
+    if not IND_ACCESS_TOKEN:
+        print(f"API Auth Error for {scrip_code}: IND_ACCESS_TOKEN is missing!")
+        return None
     start = now.replace(hour=9, minute=15, second=0, microsecond=0)
     url = f"https://api.indstocks.com/market/historical/{API_INTERVAL}"
     headers = {"Authorization": IND_ACCESS_TOKEN}
@@ -265,6 +273,7 @@ def find_key_label(box_high, box_low, orb_h, orb_l, prior_h, prior_l, round_step
 def suggest_otm_strike(price, side, step, offset):
     atm = round(price / step) * step
     return int(atm + offset) if side == "CE" else int(atm - offset)
+# --- GAMMA PART 2 END ---
 
 
 def evaluate_index(name, info, allow_new_watch):
@@ -581,4 +590,122 @@ def evaluate_index(name, info, allow_new_watch):
         msg = (
             f"🟡 <b>GAMMA WATCH (EARLY) - {name} FUT</b>\n"
             f"Status: <b>30m Squeeze Compression</b> near <b>{key_label}</b>\n"
-            f"Contract: <code>{info['
+            f"Contract: <code>{info['code']}</code> | Candle: {c_time}\n"
+            f"Box: <b>{cur_box_l:.2f} – {cur_box_h:.2f}</b> (Range: {cur_box_r:.1f} / Max {info['max_box_range']:.0f})\n"
+            f"ATR Squeeze: {avg_atr_box:.1f} vs Med {med_atr_all:.1f}\n"
+            f"<i>Open INDmoney/Navia Option Chain & check OI wall!\n"
+            f"DON'T ENTER NOW — wait for GAMMA CONFIRM + 2–6m ENTRY READY.</i>"
+        )
+        if not send_telegram(msg):
+            return
+        s["phase"] = "WATCHING"
+        s["box_high"] = cur_box_h
+        s["box_low"] = cur_box_l
+        s["box_mid"] = cur_box_m
+        s["key_label"] = key_label
+        s["watch_ts"] = c0_ts
+        s["last_proc_ts"] = c0_ts
+        save_state()
+        print(f"[{c_time}] {name}: GAMMA WATCH Sent! Box={cur_box_l:.2f}-{cur_box_h:.2f} ({key_label})")
+        return
+
+    reason_parts = []
+    if not box_tight:
+        reason_parts.append(f"Range {cur_box_r:.0f}>{info['max_box_range']:.0f}")
+    if not atr_squeezed:
+        reason_parts.append(f"ATR {avg_atr_box:.1f}/{med_atr_all:.1f}")
+    if not key_label:
+        reason_parts.append("No key lvl")
+    if not inside_box:
+        reason_parts.append("Outside box")
+    print(f"[{c_time}] {name}: Close={c0_c:.2f} | IDLE ({', '.join(reason_parts)})")
+    s["last_proc_ts"] = c0_ts
+    save_state()
+# --- GAMMA PART 3 END ---
+
+
+def check_gamma():
+    now = datetime.now(IST)
+    today = now.date()
+    reset_if_new_day(today)
+    hhmm = now.strftime("%H:%M")
+
+    active_confirmed = any(state["indices"][n]["phase"] == "CONFIRMED" for n in state["indices"])
+    if hhmm < TRADING_START:
+        print(f"[{hhmm}] Waiting for Gamma Blast window ({TRADING_START}-{TRADING_END})...")
+        return
+    if hhmm > TRADING_END and not (active_confirmed and hhmm <= "15:05"):
+        print(f"[{hhmm}] Gamma window closed ({TRADING_START}-{TRADING_END}). Waiting for next session...")
+        return
+
+    weekday = today.weekday()
+    ran_any = False
+    for name, info in get_indices(today).items():
+        if ONLY_EXPIRY_DAY and weekday != info["expiry_weekday"]:
+            continue
+        ran_any = True
+        evaluate_index(name, info, allow_new_watch=(hhmm <= TRADING_END))
+
+    if not ran_any:
+        print(f"[{hhmm}] Today is not NIFTY (Tue) or SENSEX (Thu) expiry day. Standby...")
+
+
+def _normalize_expiry_names(raw_names):
+    out = set()
+    for x in raw_names:
+        u = x.strip().upper()
+        if u in ("NIFTY", "NIFTY 50", "NIFTY50"):
+            out.add("NIFTY 50")
+        elif u == "SENSEX":
+            out.add("SENSEX")
+        elif u:
+            out.add(x.strip())
+    return out
+
+
+# --- GitHub Expiry-Only Filter (holiday-shift aware) ---
+_orig_get_indices = get_indices
+def get_indices(today):
+    items = _orig_get_indices(today)
+    env_exp = os.environ.get("ACTIVE_EXPIRIES")
+    if env_exp is None:
+        env_exp = os.environ.get("EXPIRY_INDICES")
+    if env_exp is not None:
+        active = _normalize_expiry_names(env_exp.split(","))
+    else:
+        try:
+            import expiry_calendar as ec
+            if hasattr(ec, "get_today_expiries"):
+                active = _normalize_expiry_names(ec.get_today_expiries(today))
+            elif hasattr(ec, "get_expiry_status"):
+                st = ec.get_expiry_status(today)
+                active = set()
+                if st.get("nifty_expiry"):
+                    active.add("NIFTY 50")
+                if st.get("sensex_expiry"):
+                    active.add("SENSEX")
+            else:
+                return items
+        except ImportError:
+            return items
+    return {k: v for k, v in items.items() if k in active}
+# -------------------------------------------------------
+
+print(f"Gamma Blast 5-Message Scanner Started (ExpiryOnly={ONLY_EXPIRY_DAY} | Window={TRADING_START}-{TRADING_END})...")
+if not IND_ACCESS_TOKEN or not TG_BOT_TOKEN or not TG_CHAT_ID:
+    print("⚠️ Missing env secrets in gamma_alert.py!")
+
+while True:
+    try:
+        check_gamma()
+    except Exception as e:
+        print("Error:", e)
+    now = datetime.now(IST)
+    hhmm = now.strftime("%H:%M")
+    active_confirmed = any(state["indices"][n]["phase"] == "CONFIRMED" for n in state["indices"])
+    if IS_GITHUB and hhmm > TRADING_END and not (active_confirmed and hhmm <= "15:05"):
+        print(f"[{hhmm}] Gamma window closed. Exiting cleanly on GitHub Actions.")
+        break
+    wait_sec = (60 - now.second) + 3
+    time.sleep(wait_sec)
+# --- END OF GAMMA_ALERT.PY ---
