@@ -8,15 +8,13 @@ import requests
 
 # ================= CONFIG =================
 IND_ACCESS_TOKEN = os.environ.get("IND_ACCESS_TOKEN", "").strip()
-TG_BOT_TOKEN     = os.environ.get("TG_BOT_TOKEN", "").strip() or os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
-TG_CHAT_ID       = os.environ.get("TG_CHAT_ID", "").strip() or os.environ.get("TELEGRAM_CHAT_ID", "").strip()
-
+TG_BOT_TOKEN     = os.environ.get("TG_BOT_TOKEN", "").strip()
+TG_CHAT_ID       = os.environ.get("TG_CHAT_ID", "").strip()
 MIN_BODY_RATIO = 0.60         # 60% strong candle body filter
 ALLOW_PULLBACK_ALERT = True   # False = first breakout late-aanaal andha pakkam anru skip aagum
 ORB_SLOTS = {"09:15", "09:20", "09:25", "09:30", "09:35", "09:40"}
 IST = timezone(timedelta(hours=5, minutes=30))
 STATE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fcr_state.json")
-IS_GITHUB = os.environ.get("GITHUB_ACTIONS") == "true"
 # ==========================================
 
 
@@ -84,9 +82,6 @@ def reset_if_new_day(today):
 
 
 def send_telegram(msg):
-    if not TG_BOT_TOKEN or not TG_CHAT_ID:
-        print("Telegram Error: TG_BOT_TOKEN or TG_CHAT_ID is missing!")
-        return False
     url = f"https://api.telegram.org/bot{TG_BOT_TOKEN}/sendMessage"
     try:
         r = requests.post(
@@ -113,9 +108,6 @@ def print_orb_candles(name, code, first_30m, orb_high, orb_low):
 
 
 def fetch_5m_candles(scrip_code, now):
-    if not IND_ACCESS_TOKEN:
-        print(f"API Auth Error for {scrip_code}: IND_ACCESS_TOKEN is missing!")
-        return None
     start = now.replace(hour=9, minute=15, second=0, microsecond=0)
     url = "https://api.indstocks.com/market/historical/5minute"
     headers = {"Authorization": IND_ACCESS_TOKEN}
@@ -318,25 +310,12 @@ def check_fcr():
 
 
 print(f"🚀 FCR Live Futures Scanner Started (Pullback={ALLOW_PULLBACK_ALERT}, State={STATE_FILE})...")
-missing_secrets = []
-if not IND_ACCESS_TOKEN:
-    missing_secrets.append("IND_ACCESS_TOKEN")
-if not TG_BOT_TOKEN:
-    missing_secrets.append("TG_BOT_TOKEN/TELEGRAM_BOT_TOKEN")
-if not TG_CHAT_ID:
-    missing_secrets.append("TG_CHAT_ID/TELEGRAM_CHAT_ID")
-if missing_secrets:
-    print("⚠️ Missing env secrets:", ", ".join(missing_secrets))
-
 while True:
     try:
         check_fcr()
     except Exception as e:
         print("Error:", e)
     now = datetime.now(IST)
-    if IS_GITHUB and (now.hour > 15 or (now.hour == 15 and now.minute > 35)):
-        print(f"[{now.strftime('%H:%M')}] Market closed. Exiting cleanly on GitHub Actions.")
-        break
     sec_into_5m = (now.minute % 5) * 60 + now.second
     wait_sec = (300 - sec_into_5m) + 3
     time.sleep(wait_sec)
