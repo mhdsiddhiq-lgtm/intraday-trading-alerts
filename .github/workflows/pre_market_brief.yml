@@ -1,0 +1,30 @@
+name: Institutional Pre-Market Desk Brief
+
+on:
+  schedule:
+    # 02:55 UTC = 08:25 AM IST (Arrives right around 8:30 AM IST)
+    - cron: "55 2 * * 1-5"
+  workflow_dispatch:
+
+jobs:
+  run-pre-market-brief:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Repo
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install Dependencies
+        run: |
+          pip install --upgrade pip
+          pip install yfinance pandas requests
+
+      - name: Run Institutional Pre-Market Desk Brief
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+        run: python pre_market_institutional.py
