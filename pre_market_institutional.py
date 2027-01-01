@@ -187,7 +187,7 @@ def fetch_quote(ticker: str):
 def fetch_intraday_latest(ticker: str):
     try:
         daily = clean_yf_df(yf.download(ticker, period="10d", interval="1d", progress=False, auto_adjust=False))
-        intra = clean_yf_df(yf.download(ticker, period="2d", interval="15m", progress=False, auto_adjust=False))
+        intra = clean_yf_df(yf.download(ticker, period="5", interval="15m", progress=False, auto_adjust=False))
         if len(daily) < 2:
             return None, None
         if not intra.empty:
