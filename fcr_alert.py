@@ -16,12 +16,13 @@ TG_CHAT_ID       = os.environ.get("TG_CHAT_ID", "").strip() or os.environ.get("T
 MIN_BODY_RATIO          = 0.60   # FCR breakout candle body >= 60%
 FCR_MIN_VOL_RATIO       = 1.50   # FCR breakout volume >= 1.5x median vol
 ALLOW_PULLBACK_ALERT    = True   # False = first late breakout locks that side
-REQUIRE_NIFTY_ALIGNMENT = True   # SENSEX CE/PE requires NIFTY same-side VWAP alignment
+REQUIRE_NIFTY_ALIGNMENT = True   # SENSEX CE/PE requires NIFTY alignment
 VERIFY_SENSEX_SPOT_ORB  = True   # Verify SENSEX Spot (^BSESN) also broke 30m Spot ORB
 STRICT_SPOT_VERIFY      = True   # True = skip SENSEX FCR if Spot feed fails
 
-# --- Institutional VWAP + Liquidity Sweep Setup ---
+# --- Institutional VWAP + PDH/PDL Liquidity Sweep Setup ---
 ENABLE_INSTI_SETUP       = True
+ENABLE_PDHL_SWEEP        = True
 INSTI_WINDOWS            = (("09:45", "11:15"), ("13:15", "14:45"))  # Skip 11:15-13:15 lunch chop
 INSTI_MIN_BODY_RATIO     = 0.55  # Confirmation candle body >= 55%
 INSTI_MIN_VOL_RATIO      = 1.50  # Institutional RVOL >= 1.5x median vol
@@ -53,7 +54,7 @@ def get_indices(today):
             "max_gap_from_orb": 25.0, # Fresh breakout proximity check
             "min_abs_vol": 15000.0,   # Liquidity floor per 5m candle
             "vwap_tol": 10.0,         # Insti VWAP pullback touch tolerance
-            "max_vwap_dist": 45.0,    # Insti max chase distance from VWAP
+            "max_vwap_dist": 45.0,    # Insti max chase distance from VWAP / PDH-PDL
             "sl_buf": 4.0,
             "insti_max_risk": 45.0,
             "strike_step": 50,
@@ -67,7 +68,7 @@ def get_indices(today):
             "max_gap_from_orb": 60.0, # Fresh breakout proximity check
             "min_abs_vol": 150.0,     # Filter out dead thin-volume ticks
             "vwap_tol": 35.0,         # Insti VWAP pullback touch tolerance
-            "max_vwap_dist": 130.0,   # Insti max chase distance from VWAP
+            "max_vwap_dist": 130.0,   # Insti max chase distance from VWAP / PDH-PDL
             "sl_buf": 12.0,
             "insti_max_risk": 130.0,
             "strike_step": 100,
@@ -80,8 +81,9 @@ def get_indices(today):
 def default_state(today):
     return {
         "date": today.isoformat(),
-        "alerted": {"NIFTY 50": {"CE": False, "PE": False}, "SENSEX": {"CE": False, "PE": False}},
-        "locked":  {"NIFTY 50": {"CE": False, "PE": False}, "SENSEX": {"CE": False, "PE": False}},
+        "alerted":      {"NIFTY 50": {"CE": False, "PE": False},  "SENSEX": {"CE": False, "PE": False}},
+        "locked":       {"NIFTY 50": {"CE": False, "PE": False},  "SENSEX": {"CE": False, "PE": False}},
+        "pdhl_alerted": {"NIFTY 50": {"PDH": False, "PDL": False}, "SENSEX": {"PDH": False, "PDL": False}},
         "insti_count":          {"NIFTY 50": 0, "SENSEX": 0},
         "insti_last_ts":        {"NIFTY 50": 0, "SENSEX": 0},
         "insti_last_candle_ts": {"NIFTY 50": 0, "SENSEX": 0},
@@ -100,6 +102,8 @@ def load_state(today):
                     for side in ("CE", "PE"):
                         st["alerted"][name][side] = bool(data.get("alerted", {}).get(name, {}).get(side, False))
                         st["locked"][name][side]  = bool(data.get("locked", {}).get(name, {}).get(side, False))
+                    for lvl in ("PDH", "PDL"):
+                        st["pdhl_alerted"][name][lvl] = bool(data.get("pdhl_alerted", {}).get(name, {}).get(lvl, False))
                     st["insti_count"][name]          = int(data.get("insti_count", {}).get(name, 0))
                     st["insti_last_ts"][name]        = int(data.get("insti_last_ts", {}).get(name, 0))
                     st["insti_last_candle_ts"][name] = int(data.get("insti_last_candle_ts", {}).get(name, 0))
@@ -118,13 +122,15 @@ def save_state():
 
 state = load_state(datetime.now(IST).date())
 orb_printed = {"NIFTY 50": False, "SENSEX": False}
+pdhl_cache  = {}
 
 
 def reset_if_new_day(today):
-    global state, orb_printed
+    global state, orb_printed, pdhl_cache
     if state.get("date") != today.isoformat():
         state = default_state(today)
         orb_printed = {"NIFTY 50": False, "SENSEX": False}
+        pdhl_cache  = {}
         save_state()
 
 
@@ -148,20 +154,24 @@ def send_telegram(msg):
         return False
 # --- PART 1 END ---
 
-def print_orb_candles(name, code, first_30m, orb_high, orb_low):
+
+def print_orb_candles(name, code, first_30m, orb_high, orb_low, pdhl=None):
     print(f"\n--- {name} ({code}) ORB ({len(first_30m)}/6) ---")
     for _, row in first_30m.iterrows():
         t = row["dt"].strftime("%H:%M")
         print(f"{t} | O={row['open']:.2f} H={row['high']:.2f}")
         print(f"        L={row['low']:.2f} C={row['close']:.2f} V={int(row['volume'])}")
-    print(f"ORB H={orb_high:.2f} | L={orb_low:.2f} | R={orb_high - orb_low:.2f}\n")
+    pd_txt = ""
+    if pdhl:
+        pd_txt = f" | PDH={pdhl['pdh']:.2f} PDL={pdhl['pdl']:.2f} ({pdhl['date']})"
+    print(f"ORB H={orb_high:.2f} | L={orb_low:.2f} | R={orb_high - orb_low:.2f}{pd_txt}\n")
 
 
-def fetch_5m_candles(scrip_code, now):
+def fetch_5m_candles_range(scrip_code, start_dt, end_dt, target_date, quiet=False):
     if not IND_ACCESS_TOKEN:
-        print(f"API Auth Error for {scrip_code}: IND_ACCESS_TOKEN is missing!")
-        return None
-    start = now.replace(hour=9, minute=15, second=0, microsecond=0)
+        if not quiet:
+            print(f"API Auth Error for {scrip_code}: IND_ACCESS_TOKEN is missing!")
+        return None, False
     url = "https://api.indstocks.com/market/historical/5minute"
     headers = {
         "Authorization": IND_ACCESS_TOKEN,
@@ -170,22 +180,34 @@ def fetch_5m_candles(scrip_code, now):
     }
     params = {
         "scrip-codes": scrip_code,
-        "start_time": int(start.timestamp() * 1000),
-        "end_time": int(now.timestamp() * 1000),
+        "start_time": int(start_dt.timestamp() * 1000),
+        "end_time": int(end_dt.timestamp() * 1000),
     }
-    r = requests.get(url, headers=headers, params=params, timeout=10)
+    try:
+        r = requests.get(url, headers=headers, params=params, timeout=10)
+    except Exception as e:
+        if not quiet:
+            print(f"API Network Error ({scrip_code}):", e)
+        return None, False
+
     if r.status_code in (401, 403):
-        srv = r.headers.get("server", "unknown")
-        print(f"API Error ({r.status_code}) for {scrip_code} [Server: {srv}]: {r.text[:300]}")
-        return None
-    r.raise_for_status()
+        if not quiet:
+            srv = r.headers.get("server", "unknown")
+            print(f"API Error ({r.status_code}) for {scrip_code} [Server: {srv}]: {r.text[:300]}")
+        return None, False
+    if not r.ok:
+        if not quiet:
+            print(f"API HTTP Error ({r.status_code}) for {scrip_code}")
+        return None, False
+
     res = r.json()
     data = res.get("data") or {}
     inst_data = data.get(scrip_code) if isinstance(data, dict) else None
     candles = inst_data.get("candles", []) if isinstance(inst_data, dict) else []
     if not candles:
-        print(f"API Response ({scrip_code}):", res)
-        return None
+        if not quiet:
+            print(f"API Response ({scrip_code}):", res)
+        return None, True
 
     df = pd.DataFrame(candles).rename(columns={
         "ts": "time", "o": "open", "h": "high",
@@ -196,9 +218,47 @@ def fetch_5m_candles(scrip_code, now):
     df["volume"] = df["volume"].fillna(0).astype(float) if "volume" in df.columns else 0.0
     df["time"] = df["time"].astype(int)
     df["dt"] = pd.to_datetime(df["time"], unit="s", utc=True).dt.tz_convert(IST)
-    df = df[df["dt"].dt.date == now.date()]
+    df = df[df["dt"].dt.date == target_date]
     df = df.sort_values("time").drop_duplicates(subset=["time"], keep="last").reset_index(drop=True)
-    return df if not df.empty else None
+    return (df if not df.empty else None), True
+
+
+def fetch_5m_candles(scrip_code, now):
+    start_dt = now.replace(hour=9, minute=15, second=0, microsecond=0)
+    df, _ = fetch_5m_candles_range(scrip_code, start_dt, now, now.date(), quiet=False)
+    return df
+
+
+def get_prev_day_hl(name, scrip_code, now):
+    if not ENABLE_PDHL_SWEEP:
+        return None
+    cache_key = (now.date().isoformat(), name, scrip_code)
+    if cache_key in pdhl_cache:
+        return pdhl_cache[cache_key]
+
+    had_error = False
+    for d_back in range(1, 8):
+        prev_d = now.date() - timedelta(days=d_back)
+        if prev_d.weekday() >= 5:
+            continue
+        start_dt = datetime(prev_d.year, prev_d.month, prev_d.day, 9, 15, tzinfo=IST)
+        end_dt   = datetime(prev_d.year, prev_d.month, prev_d.day, 15, 35, tzinfo=IST)
+        df_prev, ok = fetch_5m_candles_range(scrip_code, start_dt, end_dt, prev_d, quiet=True)
+        if not ok:
+            had_error = True
+            break
+        if df_prev is not None and not df_prev.empty:
+            result = {
+                "date": prev_d.isoformat(),
+                "pdh":  float(df_prev["high"].max()),
+                "pdl":  float(df_prev["low"].min()),
+            }
+            pdhl_cache[cache_key] = result
+            return result
+
+    if not had_error:
+        pdhl_cache[cache_key] = None
+    return None
 
 
 def fetch_yahoo_5m_spot(symbol, now):
@@ -309,7 +369,7 @@ def get_insti_window_label(hhmm):
 
 def evaluate_fcr(name, info, df_done, first_30m, orb_high, orb_low, nifty_ctx, spot_ctx, now):
     c0 = df_done.iloc[-1]
-    c_time  = c0["dt"].strftime("%H:%M")
+    c_time = c0["dt"].strftime("%H:%M")
     if c_time < "09:45":
         return
 
@@ -482,7 +542,7 @@ def evaluate_fcr(name, info, df_done, first_30m, orb_high, orb_low, nifty_ctx, s
             print(f"{name} FCR Strong PE Alert Sent!")
 
 
-def evaluate_institutional(name, info, df_done, nifty_ctx, spot_ctx, now):
+def evaluate_institutional(name, info, df_done, nifty_ctx, spot_ctx, pdhl, now):
     if not ENABLE_INSTI_SETUP or len(df_done) < 8:
         return
 
@@ -510,9 +570,11 @@ def evaluate_institutional(name, info, df_done, nifty_ctx, spot_ctx, now):
     c1_h, c1_l = float(c1["high"]), float(c1["low"])
     vwap0, ema9, ema20 = float(c0["vwap"]), float(c0["ema9"]), float(c0["ema20"])
 
-    c0_range   = c0_h - c0_l
-    body_ratio = abs(c0_c - c0_o) / c0_range if c0_range > 0 else 0.0
-    body_pct   = f"{body_ratio * 100:.1f}%"
+    c0_range       = c0_h - c0_l
+    body_ratio     = abs(c0_c - c0_o) / c0_range if c0_range > 0 else 0.0
+    lower_wick_rat = (min(c0_o, c0_c) - c0_l) / c0_range if c0_range > 0 else 0.0
+    upper_wick_rat = (c0_h - max(c0_o, c0_c)) / c0_range if c0_range > 0 else 0.0
+    body_pct       = f"{body_ratio * 100:.1f}%"
 
     base_vol  = get_vol_baseline(df_done)
     vol_ratio = (c0_v / base_vol) if base_vol > 0 else 0.0
@@ -524,14 +586,17 @@ def evaluate_institutional(name, info, df_done, nifty_ctx, spot_ctx, now):
     sl_buf   = info["sl_buf"]
     max_risk = info["insti_max_risk"]
 
-    side = ""
+    side       = ""
+    title_tag  = "INSTI VWAP SETUP"
     setup_type = ""
-    sl_lvl = 0.0
-    risk_pts = 0.0
-    tp_lvl = 0.0
-    trig_lvl = 0.0
+    level_line = f"VWAP: <b>{vwap0:.2f}</b> | EMA9: {ema9:.1f} / EMA20: {ema20:.1f}"
+    sweep_key  = ""
+    sl_lvl     = 0.0
+    risk_pts   = 0.0
+    tp_lvl     = 0.0
+    trig_lvl   = 0.0
 
-    # Institutional Bullish: Trend (EMA9 > EMA20) + VWAP Pullback/Sweep + Volume Confirmation
+    # --- SETUP A: Institutional Trend + VWAP Pullback / Sweep ---
     if (
         c0_c > vwap0
         and ema9 > ema20
@@ -543,17 +608,16 @@ def evaluate_institutional(name, info, df_done, nifty_ctx, spot_ctx, now):
         and min(c0_l, c1_l) <= vwap0 + tol
     ):
         if name == "SENSEX" and REQUIRE_NIFTY_ALIGNMENT and nifty_ctx and not nifty_ctx["bullish"]:
-            print(f"[{c_time}] INSTI {name}: CE skipped (NIFTY mismatch: {nifty_ctx['label']})")
-            return
-        sl_lvl = min(c0_l, c1_l) - sl_buf
-        risk_pts = c0_c - sl_lvl
-        if 0 < risk_pts <= max_risk:
-            side = "CE"
-            setup_type = "VWAP Liquidity Sweep & Reclaim" if min(c0_l, c1_l) < vwap0 else "VWAP Pullback Bounce"
-            tp_lvl = c0_c + risk_pts * INSTI_RR_MULTIPLE
-            trig_lvl = c0_h
+            print(f"[{c_time}] INSTI {name}: VWAP CE skipped (NIFTY mismatch: {nifty_ctx['label']})")
+        else:
+            sl_lvl = min(c0_l, c1_l) - sl_buf
+            risk_pts = c0_c - sl_lvl
+            if 0 < risk_pts <= max_risk:
+                side = "CE"
+                setup_type = "VWAP Liquidity Sweep & Reclaim" if min(c0_l, c1_l) < vwap0 else "VWAP Pullback Bounce"
+                tp_lvl = c0_c + risk_pts * INSTI_RR_MULTIPLE
+                trig_lvl = c0_h
 
-    # Institutional Bearish: Trend (EMA9 < EMA20) + VWAP Pullback/Sweep + Volume Confirmation
     elif (
         c0_c < vwap0
         and ema9 < ema20
@@ -565,15 +629,68 @@ def evaluate_institutional(name, info, df_done, nifty_ctx, spot_ctx, now):
         and max(c0_h, c1_h) >= vwap0 - tol
     ):
         if name == "SENSEX" and REQUIRE_NIFTY_ALIGNMENT and nifty_ctx and not nifty_ctx["bearish"]:
-            print(f"[{c_time}] INSTI {name}: PE skipped (NIFTY mismatch: {nifty_ctx['label']})")
-            return
-        sl_lvl = max(c0_h, c1_h) + sl_buf
-        risk_pts = sl_lvl - c0_c
-        if 0 < risk_pts <= max_risk:
-            side = "PE"
-            setup_type = "VWAP Liquidity Sweep & Reclaim" if max(c0_h, c1_h) > vwap0 else "VWAP Pullback Rejection"
-            tp_lvl = c0_c - risk_pts * INSTI_RR_MULTIPLE
-            trig_lvl = c0_l
+            print(f"[{c_time}] INSTI {name}: VWAP PE skipped (NIFTY mismatch: {nifty_ctx['label']})")
+        else:
+            sl_lvl = max(c0_h, c1_h) + sl_buf
+            risk_pts = sl_lvl - c0_c
+            if 0 < risk_pts <= max_risk:
+                side = "PE"
+                setup_type = "VWAP Liquidity Sweep & Reclaim" if max(c0_h, c1_h) > vwap0 else "VWAP Pullback Rejection"
+                tp_lvl = c0_c - risk_pts * INSTI_RR_MULTIPLE
+                trig_lvl = c0_l
+
+    # --- SETUP B: Institutional PDH / PDL Liquidity Sweep (Stop-Hunt Reversal) ---
+    if not side and ENABLE_PDHL_SWEEP and pdhl:
+        pdh, pdl = pdhl["pdh"], pdhl["pdl"]
+        # PDL Stop-Hunt & Reclaim (CE)
+        if (
+            not state["pdhl_alerted"][name]["PDL"]
+            and min(c0_l, c1_l) < pdl
+            and c0_c > pdl
+            and (c0_c - pdl) <= max_vdis
+            and c0_c > c0_o
+            and body_ratio >= INSTI_MIN_BODY_RATIO
+            and vol_ok
+            and ((c0_c > c1_h) or (c0_l < pdl and lower_wick_rat >= 0.20))
+        ):
+            if name == "SENSEX" and REQUIRE_NIFTY_ALIGNMENT and nifty_ctx and not nifty_ctx["green"]:
+                print(f"[{c_time}] INSTI {name}: PDL Sweep CE skipped (NIFTY not green: {nifty_ctx['label']})")
+            else:
+                sl_lvl = min(c0_l, c1_l) - sl_buf
+                risk_pts = c0_c - sl_lvl
+                if 0 < risk_pts <= max_risk:
+                    side = "CE"
+                    sweep_key = "PDL"
+                    title_tag = "INSTI PDL SWEEP"
+                    setup_type = f"PDL Stop-Hunt & Reclaim ({pdhl['date']})"
+                    level_line = f"PDL: <b>{pdl:.2f}</b> (Sweep Low: {min(c0_l, c1_l):.2f}) | VWAP: {vwap0:.2f}"
+                    tp_lvl = c0_c + risk_pts * INSTI_RR_MULTIPLE
+                    trig_lvl = c0_h
+
+        # PDH Stop-Hunt & Rejection (PE)
+        elif (
+            not state["pdhl_alerted"][name]["PDH"]
+            and max(c0_h, c1_h) > pdh
+            and c0_c < pdh
+            and (pdh - c0_c) <= max_vdis
+            and c0_c < c0_o
+            and body_ratio >= INSTI_MIN_BODY_RATIO
+            and vol_ok
+            and ((c0_c < c1_l) or (c0_h > pdh and upper_wick_rat >= 0.20))
+        ):
+            if name == "SENSEX" and REQUIRE_NIFTY_ALIGNMENT and nifty_ctx and not nifty_ctx["red"]:
+                print(f"[{c_time}] INSTI {name}: PDH Sweep PE skipped (NIFTY not red: {nifty_ctx['label']})")
+            else:
+                sl_lvl = max(c0_h, c1_h) + sl_buf
+                risk_pts = sl_lvl - c0_c
+                if 0 < risk_pts <= max_risk:
+                    side = "PE"
+                    sweep_key = "PDH"
+                    title_tag = "INSTI PDH SWEEP"
+                    setup_type = f"PDH Stop-Hunt & Rejection ({pdhl['date']})"
+                    level_line = f"PDH: <b>{pdh:.2f}</b> (Sweep High: {max(c0_h, c1_h):.2f}) | VWAP: {vwap0:.2f}"
+                    tp_lvl = c0_c - risk_pts * INSTI_RR_MULTIPLE
+                    trig_lvl = c0_l
 
     if not side:
         return
@@ -588,11 +705,11 @@ def evaluate_institutional(name, info, df_done, nifty_ctx, spot_ctx, now):
             extra += f"\nSpot({spot_ctx['time']}): <b>{spot_ctx['close']:.1f}</b> (ORB {spot_ctx['orb_low']:.1f}–{spot_ctx['orb_high']:.1f})"
 
     msg = (
-        f"🏦{icon} <b>INSTI VWAP SETUP - {name} FUT ({side})</b>\n"
+        f"🏦{icon} <b>{title_tag} - {name} FUT ({side})</b>\n"
         f"Window: <b>{win_lbl}</b> | Pattern: <b>{setup_type}</b>\n"
         f"Contract: <code>{info['code']}</code> | Candle: {c_time}\n"
         f"5m Close: <b>{c0_c:.2f}</b> (Body: {body_pct} | Vol: {vol_txt})\n"
-        f"VWAP: <b>{vwap0:.2f}</b> | EMA9: {ema9:.1f} / EMA20: {ema20:.1f}"
+        f"{level_line}"
         f"{extra}\n"
         f"Entry: Next 5m breaks <b>{trig_lvl:.2f}</b>\n"
         f"Hard SL (Fut): <b>{sl_lvl:.2f}</b> (Risk: {risk_pts:.1f} / Max {max_risk:.0f})\n"
@@ -603,8 +720,10 @@ def evaluate_institutional(name, info, df_done, nifty_ctx, spot_ctx, now):
         state["insti_count"][name] += 1
         state["insti_last_ts"][name] = now_ts
         state["insti_last_candle_ts"][name] = c0_ts
+        if sweep_key:
+            state["pdhl_alerted"][name][sweep_key] = True
         save_state()
-        print(f"[{c_time}] {name} INSTI {side} Alert Sent! ({setup_type})")
+        print(f"[{c_time}] {name} {title_tag} {side} Alert Sent! ({setup_type})")
 # --- PART 3 END ---
 
 
@@ -651,9 +770,10 @@ def check_fcr_and_insti():
 
         orb_high = float(first_30m["high"].max())
         orb_low  = float(first_30m["low"].min())
+        pdhl     = get_prev_day_hl(name, info["code"], now)
 
         if not orb_printed[name]:
-            print_orb_candles(name, info["code"], first_30m, orb_high, orb_low)
+            print_orb_candles(name, info["code"], first_30m, orb_high, orb_low, pdhl=pdhl)
             if len(first_30m) == 6 or now.hour >= 10:
                 orb_printed[name] = True
 
@@ -664,6 +784,8 @@ def check_fcr_and_insti():
             n_col = "GREEN" if n_c > n_o else ("RED" if n_c < n_o else "DOJI")
             n_vwap_pos = "Above VWAP" if n_c > n_v else "Below VWAP"
             nifty_ctx = {
+                "green":   n_c > n_o,
+                "red":     n_c < n_o,
                 "bullish": (n_c > n_o) and (n_c > n_v),
                 "bearish": (n_c < n_o) and (n_c < n_v),
                 "label":   f"{n_col} & {n_vwap_pos} ({n_c:.1f} vs VWAP {n_v:.1f})",
@@ -675,12 +797,13 @@ def check_fcr_and_insti():
             spot_ctx = get_spot_orb_context(info["spot_symbol"], datetime.now(IST), int(df_done.iloc[-1]["time"]))
 
         evaluate_fcr(name, info, df_done, first_30m, orb_high, orb_low, nifty_ctx, spot_ctx, datetime.now(IST))
-        evaluate_institutional(name, info, df_done, nifty_ctx, spot_ctx, datetime.now(IST))
+        evaluate_institutional(name, info, df_done, nifty_ctx, spot_ctx, pdhl, datetime.now(IST))
 
 
 print(
-    f"🚀 FCR + Institutional VWAP Scanner Started "
-    f"(SpotVerify={VERIFY_SENSEX_SPOT_ORB}, NiftyAlign={REQUIRE_NIFTY_ALIGNMENT}, Insti={ENABLE_INSTI_SETUP})..."
+    f"🚀 FCR + Institutional VWAP/PDHL Scanner Started "
+    f"(SpotVerify={VERIFY_SENSEX_SPOT_ORB}, NiftyAlign={REQUIRE_NIFTY_ALIGNMENT}, "
+    f"Insti={ENABLE_INSTI_SETUP}, PDHL={ENABLE_PDHL_SWEEP})..."
 )
 missing_secrets = []
 if not IND_ACCESS_TOKEN:
@@ -705,4 +828,3 @@ while True:
     wait_sec = (300 - sec_into_5m) + 3
     time.sleep(wait_sec)
 # --- END OF FCR_ALERT.PY ---
-
