@@ -103,7 +103,6 @@ def send_telegram(msg):
         return False
 # --- PART 1 END ---
 
-
 def print_orb_candles(name, code, first_30m, orb_high, orb_low):
     print(f"\n--- {name} ({code}) ORB ({len(first_30m)}/6) ---")
     for _, row in first_30m.iterrows():
@@ -119,15 +118,20 @@ def fetch_5m_candles(scrip_code, now):
         return None
     start = now.replace(hour=9, minute=15, second=0, microsecond=0)
     url = "https://api.indstocks.com/market/historical/5minute"
-    headers = {"Authorization": IND_ACCESS_TOKEN}
+    headers = {
+        "Authorization": IND_ACCESS_TOKEN,
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        "Accept": "application/json",
+    }
     params = {
         "scrip-codes": scrip_code,
         "start_time": int(start.timestamp() * 1000),
         "end_time": int(now.timestamp() * 1000),
     }
     r = requests.get(url, headers=headers, params=params, timeout=10)
-    if r.status_code == 401:
-        print(f"API Auth Error (401) for {scrip_code}: IND_ACCESS_TOKEN expired or invalid!")
+    if r.status_code in (401, 403):
+        srv = r.headers.get("server", "unknown")
+        print(f"API Error ({r.status_code}) for {scrip_code} [Server: {srv}]: {r.text[:300]}")
         return None
     r.raise_for_status()
     res = r.json()
@@ -154,7 +158,6 @@ def fetch_5m_candles(scrip_code, now):
     df = df.sort_values("time").drop_duplicates(subset=["time"], keep="last").reset_index(drop=True)
     return df if not df.empty else None
 # --- PART 2 END ---
-
 
 def check_fcr():
     now = datetime.now(IST)
