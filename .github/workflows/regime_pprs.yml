@@ -1,0 +1,39 @@
+name: 3-Phase Regime & PPRS Alert
+
+on:
+  schedule:
+    # GitHub Cron uses UTC (IST = UTC + 5:30)
+    - cron: "15 3 * * 1-5"   # 08:45 AM IST - Morning Pre-Market & Global Shock
+    - cron: "35 4 * * 1-5"   # 10:05 AM IST - Live Sideways Trap / Breakout Check
+    - cron: "40 9 * * 1-5"   # 03:10 PM IST - EOD 3-Phase & PPRS BTST Alert
+    - cron: "50 9 * * 1-5"   # 03:20 PM IST - Final Confirmation before 3:25 PM
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Test Mode (AUTO, MORNING, INTRADAY, EOD)"
+        required: true
+        default: "EOD"
+
+jobs:
+  run-regime-scanner:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Repo
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install Dependencies
+        run: |
+          pip install --upgrade pip
+          pip install yfinance pandas numpy requests
+
+      - name: Run 3-Phase Regime & PPRS Scanner
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          RUN_MODE: ${{ github.event.inputs.mode || 'AUTO' }}
+        run: python regime_pprs_alert.py
