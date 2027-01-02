@@ -1,6 +1,7 @@
 import os
 import re
 import html
+import logging
 import urllib.parse
 import xml.etree.ElementTree as ET
 from datetime import datetime
@@ -10,6 +11,9 @@ import requests
 import numpy as np
 import pandas as pd
 import yfinance as yf
+
+# Silence noisy yfinance logs
+logging.getLogger("yfinance").setLevel(logging.CRITICAL)
 
 IST = ZoneInfo("Asia/Kolkata")
 
@@ -138,7 +142,6 @@ def send_telegram(sections: list):
         print(full_msg)
         return
 
-    # Group whole sections into chunks <= 3800 chars so HTML tags never break
     chunks = []
     current = ""
     for sec in sections:
@@ -163,9 +166,12 @@ def send_telegram(sections: list):
         resp = requests.post(url, json=payload, timeout=15)
         if resp.status_code != 200:
             print(f"Telegram Error (Part {idx}): {resp.status_code} - {resp.text}")
-            # Fallback to plain text if HTML fails for any unexpected character
-            payload.pop("parse_mode", None)
-            requests.post(url, json=payload, timeout=15)
+            plain_payload = {
+                "chat_id": TELEGRAM_CHAT_ID,
+                "text": html.unescape(re.sub(r"<[^>]+>", "", chunk)),
+                "disable_web_page_preview": True
+            }
+            requests.post(url, json=plain_payload, timeout=15)
         else:
             print(f"Telegram alert part {idx}/{len(chunks)} sent successfully.")
 
@@ -187,7 +193,8 @@ def fetch_quote(ticker: str):
 def fetch_intraday_latest(ticker: str):
     try:
         daily = clean_yf_df(yf.download(ticker, period="10d", interval="1d", progress=False, auto_adjust=False))
-        intra = clean_yf_df(yf.download(ticker, period="5", interval="15m", progress=False, auto_adjust=False))
+        # FIXED: period="5d" instead of invalid period="5"
+        intra = clean_yf_df(yf.download(ticker, period="5d", interval="15m", progress=False, auto_adjust=False))
         if len(daily) < 2:
             return None, None
         if not intra.empty:
@@ -363,7 +370,7 @@ def scan_second_order_catalysts():
                 f"• <b>Risk-Filtered Watchlist:</b>\n" + "\n".join(stock_lines)
             )
             triggered_blocks.append(block)
-            if len(triggered_blocks) >= 3:  # Keep alert crisp & fast
+            if len(triggered_blocks) >= 3:
                 break
 
     if not triggered_blocks:
@@ -440,13 +447,14 @@ def build_report_sections():
         val, pct = fetch_intraday_latest(ticker) if is_live else fetch_quote(ticker)
         if val is not None:
             us_lines.append(f"• {esc(label)}: <b>{val:,.1f}</b> ({fmt_pct(pct)})")
-            if ticker in ("^GSPC", "ES=F"):
-                if pct >= 0.6:
-                    score += 1
-                elif pct <= -0.6:
+            if pct is not None:
+                if ticker in ("^GSPC", "ES=F"):
+                    if pct >= 0.6:
+                        score += 1
+                    elif pct <= -0.6:
+                        score -= 1
+                if ticker == "^VIX" and pct >= 8.0:
                     score -= 1
-            if ticker == "^VIX" and pct >= 8.0:
-                score -= 1
     sections.append("<b>2️⃣ US MARKETS &amp; LIVE FUTURES</b>\n" + ("\n".join(us_lines) if us_lines else "• Data unavailable"))
 
     # 3. ASIAN MARKETS
@@ -455,7 +463,8 @@ def build_report_sections():
         val, pct = fetch_intraday_latest(ticker)
         if val is not None:
             asia_lines.append(f"• {esc(label)}: <b>{val:,.0f}</b> ({fmt_pct(pct)})")
-            asia_pcts.append(pct)
+            if pct is not None:
+                asia_pcts.append(pct)
     if asia_pcts:
         avg_asia = sum(asia_pcts) / len(asia_pcts)
         if avg_asia >= 0.5:
